@@ -19,8 +19,16 @@ ESM only. Requires Node `>=26.13.0`.
 
 ## Install
 
+This package is not on npm. Install it from GitHub, pinned to a release tag:
+
 ```sh
-npm install dns-checker
+npm install "github:SteveVaneeckhout/dns-checker#semver:^3.0.0"
+```
+
+npm 12 and newer refuse git dependencies by default. Allow the ones listed in your project's own `package.json` with this line in the project's `.npmrc`:
+
+```ini
+allow-git=root
 ```
 
 ## Quick start
@@ -32,8 +40,9 @@ const result = await checkDomain("example.com");
 console.log(JSON.stringify(result, null, 2));
 ```
 
-`checkDomain` runs all seven independent checks in parallel and the DANE check
-after DNSSEC has been evaluated (DANE requires a valid DNSSEC chain).
+`checkDomain` runs six checks in parallel (ip, nameservers, sameness, dnssec,
+caa, redirects) and the DANE check after DNSSEC has been evaluated (DANE
+requires a valid DNSSEC chain). The DNSSEC check answers questions 4 and 5.
 
 ## API
 
@@ -232,7 +241,7 @@ Amazon) and the brand and reseller names its certificates carry (GeoTrust,
 RapidSSL, Thawte for DigiCert; ZeroSSL, GoGetSSL, InCommon for Sectigo).
 **Unknown CA tags produce a clear error rather than silently passing** — that
 way a CAA policy referring to a CA the library doesn't know about is surfaced
-as a configuration warning, not silently treated as success.
+(`unknown CA tag: …` in `errors`), not silently treated as success.
 
 ## Limitations / non-goals (v1)
 
@@ -267,11 +276,11 @@ console.dir(r, { depth: null });
 
 - `npm run build` — compile to `dist/`.
 - `npm test` — run vitest.
-- `npm run test:coverage` — coverage report. Thresholds are set at a pragmatic
-  level (80/75/80/80) because the transport layer is hard to unit-test without
-  real network services; the core logic in `src/checks/` and `src/dnssec/` is
-  covered ≥95%.
+- `npm run test:coverage` — coverage report. The build fails below 90% lines,
+  80% branches, 90% functions and 85% statements; actual coverage is higher
+  (about 97% of statements).
 - `npm run typecheck` — `tsc --noEmit`.
+- `npm run lint` — oxlint.
 - `npm run fmt` / `fmt:check` — oxfmt.
 
 ## License
