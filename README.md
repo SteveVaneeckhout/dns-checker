@@ -58,7 +58,7 @@ interface CheckResult {
   ip: IpResult; // A/AAAA presence + TLS reachability
   nameservers: NameserverResult; // NS dual-stack reachability
   sameness: SamenessResult; // every A/AAAA address serves the same response
-  dnssec: DnssecResult; // signed + chain validity + chain steps
+  dnssec: DnssecResult; // signed + chain validity + chain steps (+ insecure CNAME)
   caa: CaaResult; // records + cert issuer match
   dane: DaneResult; // TLSA + cert match
   redirects: RedirectResult; // http/https × apex/www redirect chains, per IP family
@@ -114,26 +114,34 @@ A custom `TlsTransport.handshake()` result must be `Disposable`: the checks hold
 
 ## What each check actually does
 
-| Check       | Wire calls                                                                                                                                                                |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| ip          | Resolve A + AAAA, then TLS handshake to each on port 443 to confirm reachability.                                                                                         |
-| nameservers | Resolve NS for the apex, then SOA-probe each NS on UDP/53 over both v4 and v6.                                                                                            |
-| sameness    | Resolve A + AAAA, send HTTP/1.1 GET to every address, then compare status, `Location` and a Jaccard byte-shingle body similarity against a reference response.            |
-| dnssec      | Walk root → … → apex with the DO bit set, verify every RRSIG locally with `node:crypto`.                                                                                  |
-| caa         | Tree-walk CAA per RFC 8659, fetch the leaf cert, match issuer against the CAA tag.                                                                                        |
-| dane        | Query TLSA at `_443._tcp.<host>`, verify with DNSSEC, match against the served cert.                                                                                      |
-| redirects   | Resolve A + AAAA for apex and `www`, then for each family GET the four entry points (HTTP on port 80, HTTPS on 443) and follow every redirect by hand, also across hosts. |
+| Check       | Wire calls                                                                                                                                                                                                                           |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| ip          | Resolve A + AAAA, then TLS handshake to each on port 443 to confirm reachability.                                                                                                                                                    |
+| nameservers | Resolve NS for the apex, then SOA-probe each NS on UDP/53 over both v4 and v6.                                                                                                                                                       |
+| sameness    | Resolve A + AAAA, send HTTP/1.1 GET to every address, then compare status, `Location` and a Jaccard byte-shingle body similarity against a reference response.                                                                       |
+| dnssec      | Walk root → … → apex with the DO bit set, verify every RRSIG locally with `node:crypto`.                                                                                                                                             |
+| caa         | Tree-walk CAA per RFC 8659, fetch the leaf cert, match issuer against the CAA tag.                                                                                                                                                   |
+| dane        | Require a secure DNSSEC result for the host, query TLSA at `_443._tcp.<host>`, verify it, match against the served cert.                                                                                                             |
+| redirects   | Resolve A + AAAA for the apex and `www` (or only the name, when it is not a zone apex), then for each family GET each name over HTTP and HTTPS (HTTP on port 80, HTTPS on 443) and follow every redirect by hand, also across hosts. |
 
 ### Redirects
 
-The redirect check derives the apex and the `www` name from the hostname
-(`example.com` and `www.example.com`, whichever one you pass) and requests
-the four entry points:
+The redirect check first decides which names to request. It strips a leading
+`www.` from the hostname and asks DNS for that name's SOA record:
 
-- `http://example.com/`
-- `http://www.example.com/`
-- `https://example.com/`
-- `https://www.example.com/`
+- **A zone apex**, such as `example.com`, has its own SOA record. Visitors type
+  it with and without `www`, so the check pairs it with `www.example.com`,
+  whichever of the two you pass, and requests four entry points:
+  - `http://example.com/`
+  - `http://www.example.com/`
+  - `https://example.com/`
+  - `https://www.example.com/`
+- **Any other name**, such as `careers.example.com`, is checked alone, at
+  `http://careers.example.com/` and `https://careers.example.com/`. Nobody
+  expects a `www.careers.example.com`.
+
+If the SOA lookup fails, the check requests the pair as for a zone apex and
+adds a warning. The names it requested are in `hosts`.
 
 It follows each chain one response at a time, up to 9 redirects, and records
 every hop (`url`, `address`, `status`, `location`). It does this separately
@@ -162,7 +170,7 @@ must still answer 2xx.
   permanent one (301, 308) belongs
 - a redirect from HTTPS back to HTTP
 - a redirect without a usable `Location` header
-- a name without an address in a family the other name has
+- for a zone apex, a name without an address in a family the other name has
 - a canonical origin that is not HTTPS
 
 **Warning** (`ok` is unaffected): an `http://` entry point whose first redirect
@@ -254,6 +262,25 @@ KSK-2024). The resolver is **not** trusted to set the AD flag.
 Supported DNSKEY algorithms: 8 (RSA/SHA-256), 10 (RSA/SHA-512),
 13 (ECDSA P-256/SHA-256), 14 (ECDSA P-384/SHA-384), 15 (Ed25519).
 Older algorithms (5/7 RSA/SHA-1) are explicitly not supported.
+
+**CNAMEs.** When the hostname is a CNAME, the check verifies the CNAME's
+signature and then validates its target the same way, following up to 8
+CNAMEs. The chain must be valid all the way to the addresses. Two cases fail:
+
+- **The target fails validation**, for example a signature that doesn't
+  verify. The errors from validating the target are listed, prefixed with
+  `(resolving <target>)`.
+- **The target is in a zone without DNSSEC.** DNSSEC calls this state
+  _insecure_. It is common with CDNs: `www.bkr.nl`, for example, is a signed
+  CNAME into Azure Front Door's unsigned `azurefd.net`. Every signature up
+  to the CNAME verifies, but the hostname's addresses are not protected. The
+  check reports `ok` and `chainValid` as `false`, `signed` as `true`
+  (the hostname's own zone is signed), the CNAME that leaves the signed
+  zones in `insecureCname` as `{ name, target }`, and one error:
+  `CNAME www.bkr.nl -> ….azurefd.net: the target is not in a signed zone, so the addresses of www.bkr.nl are not protected by DNSSEC`.
+
+The DANE check refuses an insecure hostname with its own error, because TLSA
+records only apply when the addresses themselves are secure (RFC 7671 §7).
 
 ### CAA
 

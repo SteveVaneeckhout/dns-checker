@@ -7,6 +7,7 @@ import { runDaneCheck, tlsaMatches } from "../../src/checks/dane.ts";
 import { resolveOptions } from "../../src/options.ts";
 import {
   buildPacket,
+  makeCnameWorld,
   makeDsForChild,
   makeZone,
   makeTrustAnchorFor,
@@ -121,6 +122,34 @@ describe("runDaneCheck", () => {
     });
     expect(r.ok).toBe(false);
     expect(r.errors.join(" ")).toMatch(/DANE requires/);
+  });
+
+  it("refuses when the hostname is a CNAME into an unsigned zone", async () => {
+    const dns = mockDns(() => packetWith([]));
+    const tls = mockTls(() => fakeHandshake(fakeCert()));
+    // What the DNSSEC check reports for this case: not valid, with the CNAME named.
+    const r = await runDaneCheck("host.test", opts, dns, tls, {
+      ok: false,
+      errors: ["CNAME host.test -> edge.cdn.net: the target is not in a signed zone, …"],
+      signed: true,
+      chainValid: false,
+      chain: [],
+      insecureCname: { name: "host.test", target: "edge.cdn.net" },
+    });
+    expect(r.ok).toBe(false);
+    expect(r.errors).toEqual([
+      "DANE requires DNSSEC-protected addresses; CNAME host.test -> edge.cdn.net leads into an unsigned zone",
+    ]);
+  });
+
+  it("checks the hostname's own DNSSEC when not supplied, insecure CNAME included", async () => {
+    const { anchor, query } = makeCnameWorld();
+    const tls = mockTls(() => fakeHandshake(fakeCert()));
+    const local = resolveOptions("host.parent.tld", { trustAnchors: [anchor] });
+    const r = await runDaneCheck("host.parent.tld", local, mockDns(query), tls);
+    expect(r.errors).toEqual([
+      "DANE requires DNSSEC-protected addresses; CNAME host.parent.tld -> edge.cdn.net leads into an unsigned zone",
+    ]);
   });
 
   it("falls back to validating DNSSEC itself when not supplied (and fails)", async () => {

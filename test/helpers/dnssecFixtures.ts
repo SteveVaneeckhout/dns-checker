@@ -143,3 +143,72 @@ export function buildPacket(answers: Answer[], rrsigs: RrsigData[]): DecodedPack
     additionals: [],
   } as DecodedPacket;
 }
+
+export interface CnameWorldOptions {
+  /** `cdn.net` is signed, but the target's A record is signed with the wrong key. */
+  brokenTarget?: boolean;
+  /** `host.parent.tld` → `alias.parent.tld` → `edge.cdn.net` instead of a direct CNAME. */
+  viaAlias?: boolean;
+}
+
+/**
+ * A signed zone `parent.tld` whose `host.parent.tld` is a signed CNAME to `edge.cdn.net`. Like
+ * Azure Front Door, `cdn.net` has no DS (unsigned) under the signed `net`, and `edge.cdn.net`
+ * is an unsigned CNAME to `lb.tm-cdn.net`, whose A record is unsigned too.
+ */
+export function makeCnameWorld(opts: CnameWorldOptions = {}): {
+  anchor: RootTrustAnchor;
+  query: QueryHandler;
+} {
+  const root = makeZone(".");
+  const zones = new Map<string, ZoneKeys>(
+    ["tld", "parent.tld", "net", "cdn.net"].map((n) => [n, makeZone(n)]),
+  );
+  const zone = (n: string): ZoneKeys => (n === "." ? root : zones.get(n)!);
+  const ds = new Map<string, ReturnType<typeof makeDsForChild>>();
+  const delegate = (parent: string, child: string) =>
+    ds.set(child, makeDsForChild(zone(parent), child, zone(child)));
+  delegate(".", "tld");
+  delegate("tld", "parent.tld");
+  delegate(".", "net");
+  if (opts.brokenTarget) delegate("net", "cdn.net");
+
+  const cname = (name: string, data: string, signer?: ZoneKeys): DecodedPacket => {
+    const rr: Answer[] = [{ name, type: "CNAME", data }];
+    return buildPacket(rr, signer ? [signRrset(rr, "CNAME", signer, name)] : []);
+  };
+  const a = (name: string, signer?: ZoneKeys): DecodedPacket => {
+    const rr: Answer[] = [{ name, type: "A", data: "192.0.2.7" }];
+    return buildPacket(rr, signer ? [signRrset(rr, "A", signer, name)] : []);
+  };
+
+  const records = new Map<string, DecodedPacket>();
+  const parent = zone("parent.tld");
+  if (opts.viaAlias) {
+    records.set("host.parent.tld", cname("host.parent.tld", "alias.parent.tld", parent));
+    records.set("alias.parent.tld", cname("alias.parent.tld", "edge.cdn.net", parent));
+  } else {
+    records.set("host.parent.tld", cname("host.parent.tld", "edge.cdn.net", parent));
+  }
+  if (opts.brokenTarget) {
+    records.set("edge.cdn.net", a("edge.cdn.net", makeZone("cdn.net")));
+  } else {
+    records.set("edge.cdn.net", cname("edge.cdn.net", "lb.tm-cdn.net"));
+    records.set("lb.tm-cdn.net", a("lb.tm-cdn.net"));
+  }
+
+  const empty = buildPacket([], []);
+  const query: QueryHandler = ({ type, name }) => {
+    if (type === "DNSKEY") {
+      const keys = name === "." || ds.has(name) ? zone(name) : undefined;
+      return keys ? buildPacket(keys.dnskeyAnswers, [keys.dnskeySig]) : empty;
+    }
+    if (type === "DS") {
+      const d = ds.get(name);
+      return d ? buildPacket(d.records, [d.rrsig]) : empty;
+    }
+    if (type === "A") return records.get(name) ?? empty;
+    return empty;
+  };
+  return { anchor: makeTrustAnchorFor(root), query };
+}

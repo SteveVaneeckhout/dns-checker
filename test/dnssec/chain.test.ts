@@ -4,6 +4,7 @@ import type { DnsTransport } from "../../src/net/dns.ts";
 import { validateChain, verifyRecord } from "../../src/dnssec/chain.ts";
 import {
   buildPacket,
+  makeCnameWorld,
   makeDsForChild,
   makeTrustAnchorFor,
   makeZone,
@@ -236,7 +237,7 @@ describe("validateChain", () => {
     expect(result.errors.join(" ")).toMatch(/RRSIG invalid/);
   });
 
-  it("reports signed=false when queried name CNAMEs into an unsigned zone", async () => {
+  it("reports a signed CNAME into an unsigned TLD as insecure and not valid", async () => {
     const root = makeZone(".");
     const tld = makeZone("tld");
     const parent = makeZone("parent.tld");
@@ -266,10 +267,51 @@ describe("validateChain", () => {
     };
 
     const result = await validateChain("host.parent.tld", transport, [anchor]);
+    expect(result.signed).toBe(true);
+    expect(result.chainValid).toBe(false);
+    expect(result.failed).toBe(false);
+    expect(result.errors).toEqual([
+      "CNAME host.parent.tld -> target.other-tld: the target is not in a signed zone, so the addresses of host.parent.tld are not protected by DNSSEC",
+    ]);
+    expect(result.chain.map((c) => c.zone)).toEqual([".", "tld", "parent.tld"]);
+    expect(result.insecureCname).toEqual({ name: "host.parent.tld", target: "target.other-tld" });
+  });
+
+  it("reports a CNAME into an unsigned zone under a signed TLD as insecure", async () => {
+    // Like www.bkr.nl -> ….azurefd.net: `net` is signed, `azurefd.net` is not.
+    const { anchor, query } = makeCnameWorld();
+    const result = await validateChain("host.parent.tld", { query } as DnsTransport, [anchor]);
+    expect(result.signed).toBe(true);
+    expect(result.chainValid).toBe(false);
+    expect(result.failed).toBe(false);
+    // One error about the CNAME; none of the target zone's expected "is unsigned" messages.
+    expect(result.errors).toEqual([
+      "CNAME host.parent.tld -> edge.cdn.net: the target is not in a signed zone, so the addresses of host.parent.tld are not protected by DNSSEC",
+    ]);
+    expect(result.insecureCname).toEqual({ name: "host.parent.tld", target: "edge.cdn.net" });
+  });
+
+  it("names the CNAME that leaves the signed zones when the chain has two", async () => {
+    const { anchor, query } = makeCnameWorld({ viaAlias: true });
+    const result = await validateChain("host.parent.tld", { query } as DnsTransport, [anchor]);
+    expect(result.chainValid).toBe(false);
+    expect(result.insecureCname).toEqual({ name: "alias.parent.tld", target: "edge.cdn.net" });
+    expect(result.errors).toEqual([
+      "CNAME alias.parent.tld -> edge.cdn.net: the target is not in a signed zone, so the addresses of host.parent.tld are not protected by DNSSEC",
+    ]);
+  });
+
+  it("still fails when the CNAME target's signature does not verify", async () => {
+    const { anchor, query } = makeCnameWorld({ brokenTarget: true });
+    const result = await validateChain("host.parent.tld", { query } as DnsTransport, [anchor]);
     expect(result.signed).toBe(false);
     expect(result.chainValid).toBe(false);
-    expect(result.chain.map((c) => c.zone)).toEqual([".", "tld", "parent.tld"]);
-    expect(result.errors.join(" ")).toMatch(/target is insecure/);
+    expect(result.failed).toBe(true);
+    expect(result.insecureCname).toBeUndefined();
+    expect(result.errors).toEqual([
+      "(resolving edge.cdn.net) A edge.cdn.net RRSIG did not verify",
+      "CNAME host.parent.tld -> edge.cdn.net: target failed DNSSEC validation",
+    ]);
   });
 
   it("reports signed=true when queried name has a signed CNAME to a signed target", async () => {
@@ -346,6 +388,8 @@ describe("validateChain", () => {
 
     const result = await validateChain("host.parent.tld", transport, [anchor]);
     expect(result.signed).toBe(false);
+    expect(result.failed).toBe(false);
+    expect(result.insecureCname).toBeUndefined();
     expect(result.errors.join(" ")).toMatch(/CNAME host\.parent\.tld is unsigned/);
   });
 

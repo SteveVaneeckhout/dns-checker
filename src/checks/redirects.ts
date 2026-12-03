@@ -1,6 +1,6 @@
 import type { DnsTransport } from "../net/dns.js";
 import { REDIRECT_STATUSES, type HttpFetchResult, type HttpTransport } from "../net/http.js";
-import { stringRecords } from "../net/records.js";
+import { isZoneApex, stringRecords } from "../net/records.js";
 import type {
   RedirectChain,
   RedirectFamilyResult,
@@ -34,9 +34,32 @@ export function apexAndWww(hostname: string): { apex: string; www: string } {
     : { apex: hostname, www: `www.${hostname}` };
 }
 
-/** The four entry points: http/https × apex/www. */
-export function startUrls(apex: string, www: string): string[] {
-  return [`http://${apex}/`, `http://${www}/`, `https://${apex}/`, `https://${www}/`];
+/**
+ * The names whose entry points are checked. A zone apex such as `example.com` (or its `www`
+ * name) is checked together with the other one of the pair. Any other name, such as
+ * `careers.example.com`, is checked alone: nobody expects a `www.careers.example.com`.
+ */
+export async function redirectHosts(
+  hostname: string,
+  dns: DnsTransport,
+  warnings: string[],
+): Promise<{ apex: string; www: string; hosts: string[] }> {
+  const { apex, www } = apexAndWww(hostname);
+  let apexIsZone: boolean;
+  try {
+    apexIsZone = await isZoneApex(dns, apex);
+  } catch (e) {
+    warnings.push(
+      `could not tell whether ${apex} is a zone apex (SOA lookup: ${errorMessage(e)}); checked ${apex} and ${www} both`,
+    );
+    apexIsZone = true;
+  }
+  return { apex, www, hosts: apexIsZone ? [apex, www] : [hostname] };
+}
+
+/** The entry points: http:// for each host, then https:// for each host. */
+export function startUrls(hosts: readonly string[]): string[] {
+  return [...hosts.map((h) => `http://${h}/`), ...hosts.map((h) => `https://${h}/`)];
 }
 
 function isSuccess(status: number | undefined): boolean {
@@ -217,18 +240,17 @@ function pickCanonical(chains: readonly RedirectChain[]): string | undefined {
 async function runFamily(
   family: Family,
   urls: readonly string[],
-  apex: string,
-  www: string,
+  hosts: readonly string[],
   opts: ResolvedOptions,
   dns: DnsTransport,
   http: HttpTransport,
   errors: string[],
 ): Promise<RedirectFamilyResult> {
   const resolve = createResolver(dns, family);
-  const [apexLookup, wwwLookup] = await Promise.all([resolve(apex), resolve(www)]);
-  if (apexLookup.address === undefined && wwwLookup.address === undefined) {
+  const lookups = await Promise.all(hosts.map(resolve));
+  if (lookups.every((l) => l.address === undefined)) {
     // A missing family is the ip check's finding; only a failed lookup is an error here.
-    for (const lookup of [apexLookup, wwwLookup]) {
+    for (const lookup of lookups) {
       if (lookup.failed && lookup.error !== undefined) errors.push(lookup.error);
     }
     return { available: false, chains: [] };
@@ -243,18 +265,18 @@ export async function runRedirectCheck(
   dns: DnsTransport,
   http: HttpTransport,
 ): Promise<RedirectResult> {
-  const { apex, www } = apexAndWww(hostname);
-  const urls = startUrls(apex, www);
   const errors: string[] = [];
   const warnings: string[] = [];
+  const { apex, www, hosts } = await redirectHosts(hostname, dns, warnings);
+  const urls = startUrls(hosts);
   const [ipv4, ipv6] = await Promise.all([
-    runFamily(IPV4, urls, apex, www, opts, dns, http, errors),
-    runFamily(IPV6, urls, apex, www, opts, dns, http, errors),
+    runFamily(IPV4, urls, hosts, opts, dns, http, errors),
+    runFamily(IPV6, urls, hosts, opts, dns, http, errors),
   ]);
 
-  const result: RedirectResult = { ok: false, errors, warnings, apex, www, ipv4, ipv6 };
+  const result: RedirectResult = { ok: false, errors, warnings, apex, www, hosts, ipv4, ipv6 };
   if (!ipv4.available && !ipv6.available) {
-    errors.push(`no IPv4 or IPv6 address for ${apex} or ${www}`);
+    errors.push(`no IPv4 or IPv6 address for ${hosts.join(" or ")}`);
     return result;
   }
 

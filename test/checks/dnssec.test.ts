@@ -3,6 +3,7 @@ import { runDnssecCheck } from "../../src/checks/dnssec.ts";
 import { resolveOptions } from "../../src/options.ts";
 import {
   buildPacket,
+  makeCnameWorld,
   makeDsForChild,
   makeTrustAnchorFor,
   makeZone,
@@ -46,5 +47,19 @@ describe("runDnssecCheck", () => {
     expect(r.signed).toBe(true);
     expect(r.chain.map((s) => s.zone)).toEqual([".", "tld", "example.tld"]);
     expect(r.chain.every((s) => s.dsVerified && s.keysVerified)).toBe(true);
+    expect(r.insecureCname).toBeUndefined();
+  });
+
+  it("is not ok when the hostname is a CNAME into an unsigned zone", async () => {
+    const { anchor, query } = makeCnameWorld();
+    const opts = resolveOptions("host.parent.tld", { trustAnchors: [anchor] });
+    const r = await runDnssecCheck("host.parent.tld", opts, mockDns(query));
+    expect(r.ok).toBe(false);
+    expect(r.signed).toBe(true);
+    expect(r.chainValid).toBe(false);
+    expect(r.insecureCname).toEqual({ name: "host.parent.tld", target: "edge.cdn.net" });
+    expect(r.errors).toEqual([
+      "CNAME host.parent.tld -> edge.cdn.net: the target is not in a signed zone, so the addresses of host.parent.tld are not protected by DNSSEC",
+    ]);
   });
 });
