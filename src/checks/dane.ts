@@ -3,6 +3,7 @@ import { hash, X509Certificate } from "node:crypto";
 import type { Answer, TlsaData } from "dns-packet";
 import type { DetailedPeerCertificate } from "node:tls";
 import { validateChain, verifyRecord } from "../dnssec/chain.js";
+import { runDnssecCheck } from "./dnssec.js";
 import { ROOT_TRUST_ANCHORS } from "../dnssec/rootKeys.js";
 import type { DnsTransport } from "../net/dns.js";
 import type { TlsHandshakeResult, TlsTransport } from "../net/tls.js";
@@ -78,16 +79,21 @@ export async function runDaneCheck(
   const tlsaName = `_443._tcp.${hostname}`;
   const anchors = opts.trustAnchors ?? ROOT_TRUST_ANCHORS;
 
-  // Validate the chain once; a caller-supplied DNSSEC result only saves the first walk.
-  let chain = dnssec === undefined ? await validateChain(tlsaName, dns, anchors) : undefined;
-  const dnssecResult: DnssecResult = dnssec ?? {
-    ok: chain!.chainValid,
-    errors: chain!.errors,
-    signed: chain!.signed,
-    chainValid: chain!.chainValid,
-    chain: chain!.chain,
-  };
+  // The hostname's own DNSSEC result; checkDomain passes the one it already has.
+  const dnssecResult: DnssecResult = dnssec ?? (await runDnssecCheck(hostname, opts, dns));
 
+  // RFC 7671 §7: TLSA records only apply when the addresses themselves are secure.
+  const insecure = dnssecResult.insecureCname;
+  if (insecure) {
+    return {
+      ok: false,
+      errors: [
+        `DANE requires DNSSEC-protected addresses; CNAME ${insecure.name} -> ${insecure.target} leads into an unsigned zone`,
+      ],
+      records: [],
+      matched: false,
+    };
+  }
   if (!dnssecResult.chainValid) {
     return {
       ok: false,
@@ -97,7 +103,7 @@ export async function runDaneCheck(
     };
   }
 
-  chain ??= await validateChain(tlsaName, dns, anchors);
+  const chain = await validateChain(tlsaName, dns, anchors);
   const recordResult = await verifyRecord("TLSA", tlsaName, chain.finalZoneDnskeys, dns);
   if (recordResult.answers.length === 0) {
     return { ok: false, errors: ["no TLSA records"], records: [], matched: false };

@@ -3,6 +3,7 @@ import { ROOT_TRUST_ANCHORS } from "../dnssec/rootKeys.js";
 export async function runDnssecCheck(hostname, opts, dns) {
     const anchors = opts.trustAnchors ?? ROOT_TRUST_ANCHORS;
     const result = await validateChain(hostname, dns, anchors);
+    const insecure = result.insecureCname;
     return {
         ok: result.chainValid,
         errors: result.errors,
@@ -13,5 +14,6 @@ export async function runDnssecCheck(hostname, opts, dns) {
             dsVerified: s.dsVerified,
             keysVerified: s.keysVerified,
         })),
+        ...(insecure ? { insecureCname: { name: insecure.name, target: insecure.target } } : {}),
     };
 }

@@ -12,11 +12,28 @@ export interface ChainValidationStep {
   keysVerified: boolean;
 }
 
+/** A signed CNAME whose target is not in a signed zone. */
+export interface InsecureCname {
+  name: string;
+  target: string;
+}
+
 export interface ChainResult {
   signed: boolean;
   chainValid: boolean;
   chain: ChainValidationStep[];
   errors: string[];
+  /**
+   * True when validation failed (a signature that does not verify, a failed lookup), as
+   * opposed to records that are simply unsigned.
+   */
+  failed: boolean;
+  /**
+   * Set when the host's records validate up to a signed CNAME into a zone without DNSSEC:
+   * DNSSEC's "insecure" state. The addresses behind it are not protected, so `chainValid` is
+   * false, though `signed` and `failed` describe the zones up to the CNAME.
+   */
+  insecureCname?: InsecureCname;
   finalZoneDnskeys: DnskeyData[];
   finalZone: string;
 }
@@ -85,6 +102,15 @@ async function fetchDs(
 
 const MAX_CNAME_DEPTH = 8;
 
+/**
+ * `secure`: the host's own record verifies (a CNAME it holds may still lead into an unsigned
+ * zone, see `insecureCname`). `unsigned`: the record has no signature. `failed`: a signature
+ * does not verify or a lookup failed.
+ */
+type LeafResult =
+  | { status: "secure"; insecureCname?: InsecureCname }
+  | { status: "unsigned" | "failed" };
+
 async function validateLeaf(
   host: string,
   parentKeys: DnskeyData[],
@@ -92,58 +118,64 @@ async function validateLeaf(
   anchors: readonly RootTrustAnchor[],
   errors: string[],
   depth: number,
-): Promise<boolean> {
+): Promise<LeafResult> {
   if (depth >= MAX_CNAME_DEPTH) {
     errors.push(`CNAME chain depth limit (${MAX_CNAME_DEPTH}) exceeded at ${host}`);
-    return false;
+    return { status: "failed" };
   }
   let packet: { answers?: Answer[] | undefined };
   try {
     packet = await dns.query({ type: "A", name: host, dnssec: true });
   } catch (e) {
     errors.push(`A query for ${host}: ${errorMessage(e)}`);
-    return false;
+    return { status: "failed" };
   }
   const cname = pickRrset(packet, "CNAME", host);
   if (cname.rrset.length > 0) {
     if (!cname.rrsig) {
       errors.push(`CNAME ${host} is unsigned`);
-      return false;
+      return { status: "unsigned" };
     }
     const sigOk = verifyRrsig(cname.rrsig, cname.rrset as unknown as Answer[], parentKeys);
     if (!sigOk) {
       errors.push(`CNAME ${host} RRSIG did not verify`);
-      return false;
+      return { status: "failed" };
     }
     const first = cname.rrset[0] as unknown as { data?: unknown } | undefined;
     const rawTarget = first?.data;
     if (typeof rawTarget !== "string") {
       errors.push(`CNAME ${host}: unparseable target`);
-      return false;
+      return { status: "failed" };
     }
     const target = rawTarget.toLowerCase().replace(/\.$/, "");
     const targetResult = await validateChain(target, dns, anchors, depth + 1);
-    if (!targetResult.signed) {
-      for (const e of targetResult.errors) errors.push(`(resolving ${target}) ${e}`);
-      errors.push(`CNAME ${host} -> ${target}: target is insecure (not in a signed zone)`);
-      return false;
+    if (targetResult.signed) {
+      return targetResult.insecureCname
+        ? { status: "secure", insecureCname: targetResult.insecureCname }
+        : { status: "secure" };
     }
-    return true;
+    if (targetResult.failed) {
+      for (const e of targetResult.errors) errors.push(`(resolving ${target}) ${e}`);
+      errors.push(`CNAME ${host} -> ${target}: target failed DNSSEC validation`);
+      return { status: "failed" };
+    }
+    // The target is merely unsigned. That is not an error of this zone, whose CNAME verified,
+    // and the target's own "is unsigned" messages are expected there, so they are dropped.
+    return { status: "secure", insecureCname: { name: host, target } };
   }
   const a = pickRrset(packet, "A", host);
   if (a.rrset.length > 0) {
     if (!a.rrsig) {
       errors.push(`A ${host} is unsigned`);
-      return false;
+      return { status: "unsigned" };
     }
     const sigOk = verifyRrsig(a.rrsig, a.rrset as unknown as Answer[], parentKeys);
     if (!sigOk) {
       errors.push(`A ${host} RRSIG did not verify`);
-      return false;
+      return { status: "failed" };
     }
-    return true;
   }
-  return true;
+  return { status: "secure" };
 }
 
 export async function validateChain(
@@ -157,6 +189,7 @@ export async function validateChain(
     chainValid: false,
     chain: [],
     errors: [],
+    failed: false,
     finalZoneDnskeys: [],
     finalZone: ".",
   };
@@ -255,13 +288,28 @@ export async function validateChain(
     lastValidatedZone = child;
   }
 
-  let leafSecure = true;
-  if (result.errors.length === 0 && result.chain.length > 1) {
-    leafSecure = await validateLeaf(host, parentKeys, dns, anchors, result.errors, depth);
+  // Every error up to here is a validation failure; only the leaf can be merely unsigned.
+  const chainFailed = result.errors.length > 0;
+  let leaf: LeafResult = { status: "secure" };
+  if (!chainFailed && result.chain.length > 1) {
+    leaf = await validateLeaf(host, parentKeys, dns, anchors, result.errors, depth);
   }
 
-  result.signed = result.chain.length > 1 && leafSecure;
-  result.chainValid = result.errors.length === 0 && result.signed;
+  result.failed = chainFailed || leaf.status === "failed";
+  result.signed = result.chain.length > 1 && leaf.status === "secure";
+  if (leaf.status === "secure" && leaf.insecureCname) {
+    const { name, target } = leaf.insecureCname;
+    result.insecureCname = { name, target };
+    // Only the name that was asked about reports it: a CNAME target validated along the way
+    // hands `insecureCname` up instead, and the caller turns it into this one error.
+    if (depth === 0) {
+      result.errors.push(
+        `CNAME ${name} -> ${target}: the target is not in a signed zone, so the addresses of ${host} are not protected by DNSSEC`,
+      );
+    }
+  }
+  // Valid means valid along the whole way to the addresses, so an insecure CNAME is not.
+  result.chainValid = result.errors.length === 0 && result.signed && !result.insecureCname;
   result.finalZoneDnskeys = parentKeys;
   result.finalZone = lastValidatedZone;
   return result;

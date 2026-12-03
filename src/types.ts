@@ -112,6 +112,13 @@ export interface DnssecResult {
   signed: boolean;
   chainValid: boolean;
   chain: DnssecChainStep[];
+  /**
+   * Set when the hostname, or a CNAME it leads to, is a signed CNAME into a zone without
+   * DNSSEC. Everything up to that CNAME validates, but the addresses behind it are not
+   * protected: DNSSEC calls this "insecure". `ok` and `chainValid` are then false and
+   * `errors` says why. Common with CDNs such as Azure Front Door.
+   */
+  insecureCname?: { name: string; target: string };
 }
 
 export interface CaaRecord {
@@ -174,8 +181,15 @@ export interface RedirectResult {
   ok: boolean;
   errors: string[];
   warnings: string[];
+  /** The hostname without a leading `www.`. */
   apex: string;
+  /** The hostname with a leading `www.`. */
   www: string;
+  /**
+   * The names whose `http://` and `https://` entry points were checked: `apex` and `www`
+   * when `apex` is a DNS zone apex (it has its own SOA record), else only the hostname.
+   */
+  hosts: string[];
   /**
    * The origin every chain should end on, such as `https://www.example.com`: the
    * `canonicalOrigin` option, else the origin most chains end on.

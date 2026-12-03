@@ -16,3 +16,15 @@ export async function stringRecords(
     return a.type === type && typeof data === "string" ? [data] : [];
   });
 }
+
+/**
+ * Whether `name` is the apex of a DNS zone: the answer holds an SOA record owned by `name`
+ * itself. A name inside a zone, or a CNAME, has none. Throws when the query fails.
+ */
+export async function isZoneApex(dns: DnsTransport, name: string): Promise<boolean> {
+  const packet = await dns.query({ type: "SOA", name });
+  const want = name.toLowerCase().replace(/\.$/, "");
+  return (packet.answers ?? []).some(
+    (a) => a.type === "SOA" && a.name.toLowerCase().replace(/\.$/, "") === want,
+  );
+}
