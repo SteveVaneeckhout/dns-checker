@@ -9,7 +9,13 @@ export interface CheckOptions {
   url?: string;
   timeoutMs?: number;
   resolver?: string;
-  bodyHashLimit?: number;
+  /** Response body bytes read per request; longer bodies are compared on this prefix. */
+  bodyLimit?: number;
+  /**
+   * Sameness check: the lowest body similarity, from 0 to 1, at which two responses count as
+   * the same page. Default 0.9.
+   */
+  similarityThreshold?: number;
   trustAnchors?: readonly RootTrustAnchorRef[];
   /**
    * Scheme and host every redirect chain must end on, e.g. `https://www.example.com`; a full
@@ -22,7 +28,8 @@ export interface ResolvedOptions {
   url: string;
   timeoutMs: number;
   resolver: string;
-  bodyHashLimit: number;
+  bodyLimit: number;
+  similarityThreshold: number;
   trustAnchors?: readonly RootTrustAnchorRef[];
   canonicalOrigin?: string;
 }
@@ -52,16 +59,45 @@ export interface NameserverResult {
   nameservers: NameserverEntry[];
 }
 
+export interface SamenessResponse {
+  address: string;
+  family: "IPv4" | "IPv6";
+  /** Absent when the request failed. */
+  status?: number;
+  /** The `Location` header of the final response, when it has one. */
+  location?: string;
+  /** Body bytes read, at most the `bodyLimit` option. */
+  bodyBytes?: number;
+  /** True when the body was longer than `bodyLimit` and only its start was compared. */
+  truncated?: boolean;
+  /**
+   * Body similarity to the reference response, from 0 to 1. Absent for the reference itself,
+   * for failed requests, and when the status or `Location` already differs.
+   */
+  similarity?: number;
+  /** True when this address serves the same response as the reference address. */
+  match: boolean;
+  /** Why the request failed or why the response does not match the reference. */
+  error?: string;
+}
+
 export interface SamenessResult {
   ok: boolean;
   errors: string[];
   url: string;
-  ipv4Address?: string;
-  ipv6Address?: string;
-  ipv4Hash?: string;
-  ipv6Hash?: string;
-  similarity?: number;
+  /** The `similarityThreshold` that was applied. */
+  threshold: number;
+  /**
+   * Similarity of the reference page to itself, from a second request to the reference
+   * address. Only measured when a response falls below `threshold`; see the README.
+   */
+  baseline?: number;
+  /** Address whose response the other addresses are compared to. */
+  reference?: string;
+  /** True when every address served the same response as the reference. */
   match: boolean;
+  /** One entry per A and AAAA address, IPv4 first, in DNS answer order. */
+  responses: SamenessResponse[];
 }
 
 export interface DnssecChainStep {

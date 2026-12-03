@@ -15,7 +15,8 @@ function hashShingle(buf: Buffer, start: number, end: number): number {
   return h1 * 0x100000 + (h2 & 0xfffff);
 }
 
-function shingleSet(buf: Buffer, k: number): Set<number> {
+/** Hashes of every `k`-byte window of `buf`; a body shorter than `k` is a single shingle. */
+export function shingleSet(buf: Buffer, k: number = DEFAULT_K): Set<number> {
   const set = new Set<number>();
   if (buf.length === 0) return set;
   if (buf.length < k) {
@@ -28,12 +29,10 @@ function shingleSet(buf: Buffer, k: number): Set<number> {
   return set;
 }
 
-export function jaccardShingleSimilarity(a: Buffer, b: Buffer, k: number = DEFAULT_K): number {
-  if (a.length === 0 && b.length === 0) return 1;
-  if (a.length === 0 || b.length === 0) return 0;
-  const setA = shingleSet(a, k);
-  const setB = shingleSet(b, k);
-  const intersection = setA.intersection(setB).size;
-  const union = setA.size + setB.size - intersection;
-  return union === 0 ? 1 : intersection / union;
+/** Jaccard index of two shingle sets: 1 when both are empty, 0 when only one is. */
+export function jaccard(a: Set<number>, b: Set<number>): number {
+  if (a.size === 0 && b.size === 0) return 1;
+  if (a.size === 0 || b.size === 0) return 0;
+  const intersection = a.intersection(b).size;
+  return intersection / (a.size + b.size - intersection);
 }

@@ -1,85 +1,193 @@
-import { createHash } from "node:crypto";
 import { stringRecords } from "../net/records.js";
 import { errorMessage } from "../util/errors.js";
-import { jaccardShingleSimilarity } from "../util/similarity.js";
-async function firstAddress(dns, type, name) {
-    return (await stringRecords(dns, type, name))[0];
+import { jaccard, shingleSet } from "../util/similarity.js";
+/**
+ * When a response falls below the threshold, it still matches if it is at most this much less
+ * similar to the reference than the reference page is to itself on a second request.
+ */
+const BASELINE_MARGIN = 0.02;
+/**
+ * The baseline never lowers the bar below this. A page that differs this much from itself
+ * says nothing about whether another address serves the same site.
+ */
+const BASELINE_FLOOR = 0.5;
+const formatScore = (n) => n.toFixed(4);
+/** Same status and same `Location`: only then are the bodies worth comparing. */
+function sameShape(a, b) {
+    return a.status === b.status && a.headers["location"] === b.headers["location"];
 }
-async function fetchResponse(http, address, servername, url, timeoutMs, bodyLimit) {
-    return http.get({ address, servername, url, timeoutMs, bodyLimit });
+function shapeDifference(ref, other) {
+    if (ref.status !== other.status)
+        return `status ${other.status}, reference has ${ref.status}`;
+    const loc = (r) => r.headers["location"] ?? "(none)";
+    return `Location ${loc(other)}, reference has ${loc(ref)}`;
 }
-function hashResponse(res) {
-    return createHash("sha256")
-        .update(`${res.status}\n${res.headers["location"] ?? ""}\n`)
-        .update(res.body)
-        .digest("hex");
+/** Body similarities between responses, by index. Each candidate reference's set is built once. */
+class Similarities {
+    fetched;
+    sets = new Map();
+    scores = new Map();
+    constructor(fetched) {
+        this.fetched = fetched;
+    }
+    setOf(i) {
+        let set = this.sets.get(i);
+        if (!set) {
+            set = shingleSet(this.fetched[i].res.body);
+            this.sets.set(i, set);
+        }
+        return set;
+    }
+    /** Similarity of `other` to `ref`; caches `ref`'s shingle set, not `other`'s. */
+    get(ref, other) {
+        const key = ref < other ? `${ref}:${other}` : `${other}:${ref}`;
+        let score = this.scores.get(key);
+        if (score === undefined) {
+            const otherSet = this.sets.get(other) ?? shingleSet(this.fetched[other].res.body);
+            score = jaccard(this.setOf(ref), otherSet);
+            this.scores.set(key, score);
+        }
+        return score;
+    }
+}
+/**
+ * Picks the response most others agree with, so one misconfigured address is reported as the
+ * odd one out instead of making every other address look wrong. Candidates are tried in
+ * order (IPv4 first); a response that already agrees with an earlier candidate is not tried.
+ */
+function pickReference(candidates, agrees) {
+    let best = candidates[0];
+    let bestCount = 0;
+    const covered = new Set();
+    for (const c of candidates) {
+        if (covered.has(c))
+            continue;
+        const group = candidates.filter((o) => o === c || agrees(c, o));
+        for (const o of group)
+            covered.add(o);
+        if (group.length > bestCount) {
+            best = c;
+            bestCount = group.length;
+        }
+        if (group.length * 2 > candidates.length)
+            break;
+    }
+    return best;
+}
+async function resolveAll(dns, hostname, errors) {
+    const lookup = async (type, family) => {
+        let addresses = [];
+        try {
+            addresses = [...new Set(await stringRecords(dns, type, hostname))];
+        }
+        catch (e) {
+            errors.push(`${type} lookup: ${errorMessage(e)}`);
+        }
+        if (addresses.length === 0)
+            errors.push(`no ${family} address available`);
+        return addresses.map((address) => ({ address, family }));
+    };
+    const [v4, v6] = await Promise.all([lookup("A", "IPv4"), lookup("AAAA", "IPv6")]);
+    return [...v4, ...v6];
 }
 export async function runSamenessCheck(hostname, opts, dns, http) {
     const errors = [];
-    const [v4, v6] = await Promise.all([
-        firstAddress(dns, "A", hostname).catch((e) => {
-            errors.push(`A lookup: ${errorMessage(e)}`);
-            return undefined;
-        }),
-        firstAddress(dns, "AAAA", hostname).catch((e) => {
-            errors.push(`AAAA lookup: ${errorMessage(e)}`);
-            return undefined;
-        }),
-    ]);
-    if (!v4 || !v6) {
-        if (!v4)
-            errors.push("no IPv4 address available");
-        if (!v6)
-            errors.push("no IPv6 address available");
-        const base = {
-            ok: false,
-            errors,
-            url: opts.url,
-            match: false,
+    const threshold = opts.similarityThreshold;
+    const fetchFrom = (address) => http.get({
+        address,
+        servername: hostname,
+        url: opts.url,
+        timeoutMs: opts.timeoutMs,
+        bodyLimit: opts.bodyLimit,
+    });
+    const targets = await resolveAll(dns, hostname, errors);
+    const fetched = await Promise.all(targets.map(async (t) => {
+        try {
+            return { ...t, res: await fetchFrom(t.address) };
+        }
+        catch (e) {
+            return { ...t, error: errorMessage(e) };
+        }
+    }));
+    const answered = fetched.flatMap((f, i) => (f.res ? [i] : []));
+    const sims = new Similarities(fetched);
+    const res = (i) => fetched[i].res;
+    let passes = (score) => score >= threshold;
+    const agrees = (ref, other) => sameShape(res(ref), res(other)) && passes(sims.get(ref, other));
+    let ref = answered.length > 0 ? pickReference(answered, agrees) : undefined;
+    let baseline;
+    let floor;
+    // Small or dynamic pages can fall below the threshold against themselves (a CSRF token in a
+    // 2 KB page costs about 9%). Measure that noise on the reference address and accept any
+    // response that is about as similar to the reference as the reference is to itself.
+    // Only a similarity shortfall can be rescued; a different status or Location cannot.
+    const belowBar = (r, o) => o !== r && sameShape(res(r), res(o)) && !passes(sims.get(r, o));
+    if (ref !== undefined && answered.some((o) => belowBar(ref, o))) {
+        const refAddress = fetched[ref].address;
+        try {
+            const again = await fetchFrom(refAddress);
+            if (sameShape(res(ref), again)) {
+                baseline = jaccard(sims.setOf(ref), shingleSet(again.body));
+                const candidate = baseline - BASELINE_MARGIN;
+                if (candidate >= BASELINE_FLOOR && candidate < threshold) {
+                    floor = candidate;
+                    passes = (score) => score >= threshold || score >= candidate;
+                    ref = pickReference(answered, agrees);
+                }
+            }
+            else {
+                errors.push(`${refAddress}: second request for the baseline returned ${shapeDifference(res(ref), again)}`);
+            }
+        }
+        catch (e) {
+            errors.push(`${refAddress}: second request for the baseline failed: ${errorMessage(e)}`);
+        }
+    }
+    const belowThreshold = (similarity) => {
+        const reason = `body similarity ${formatScore(similarity)} is below the threshold ${formatScore(threshold)}`;
+        if (floor !== undefined) {
+            return `${reason} and below the baseline ${formatScore(baseline)} minus ${BASELINE_MARGIN}`;
+        }
+        if (baseline !== undefined && baseline - BASELINE_MARGIN < BASELINE_FLOOR) {
+            return `${reason} (baseline ${formatScore(baseline)} is too low to use)`;
+        }
+        return reason;
+    };
+    const responses = fetched.map((f, i) => {
+        const head = { address: f.address, family: f.family };
+        if (!f.res)
+            return { ...head, match: false, error: `request failed: ${f.error}` };
+        const location = f.res.headers["location"];
+        const fields = {
+            ...head,
+            status: f.res.status,
+            ...(location !== undefined ? { location } : {}),
+            bodyBytes: f.res.body.length,
+            truncated: f.res.truncated,
         };
-        if (v4 !== undefined)
-            base.ipv4Address = v4;
-        if (v6 !== undefined)
-            base.ipv6Address = v6;
-        return base;
+        if (i === ref)
+            return { ...fields, match: true };
+        if (!sameShape(res(ref), f.res)) {
+            return { ...fields, match: false, error: shapeDifference(res(ref), f.res) };
+        }
+        const similarity = sims.get(ref, i);
+        return passes(similarity)
+            ? { ...fields, similarity, match: true }
+            : { ...fields, similarity, match: false, error: belowThreshold(similarity) };
+    });
+    for (const r of responses) {
+        if (r.error)
+            errors.push(`${r.address} (${r.family}): ${r.error}`);
     }
-    let ipv4Res;
-    let ipv6Res;
-    try {
-        ipv4Res = await fetchResponse(http, v4, hostname, opts.url, opts.timeoutMs, opts.bodyHashLimit);
-    }
-    catch (e) {
-        errors.push(`ipv4 fetch: ${errorMessage(e)}`);
-    }
-    try {
-        ipv6Res = await fetchResponse(http, v6, hostname, opts.url, opts.timeoutMs, opts.bodyHashLimit);
-    }
-    catch (e) {
-        errors.push(`ipv6 fetch: ${errorMessage(e)}`);
-    }
-    const result = {
-        ok: false,
+    const match = responses.length > 0 && responses.every((r) => r.match);
+    return {
+        ok: match && errors.length === 0,
         errors,
         url: opts.url,
-        ipv4Address: v4,
-        ipv6Address: v6,
-        match: false,
+        threshold,
+        ...(baseline !== undefined ? { baseline } : {}),
+        ...(ref !== undefined ? { reference: fetched[ref].address } : {}),
+        match,
+        responses,
     };
-    if (ipv4Res !== undefined &&
-        ipv6Res !== undefined &&
-        ipv4Res.status === 200 &&
-        ipv6Res.status === 200) {
-        result.similarity = jaccardShingleSimilarity(ipv4Res.body, ipv6Res.body);
-        result.ok = errors.length === 0;
-        return result;
-    }
-    const ipv4Hash = ipv4Res !== undefined ? hashResponse(ipv4Res) : undefined;
-    const ipv6Hash = ipv6Res !== undefined ? hashResponse(ipv6Res) : undefined;
-    if (ipv4Hash !== undefined)
-        result.ipv4Hash = ipv4Hash;
-    if (ipv6Hash !== undefined)
-        result.ipv6Hash = ipv6Hash;
-    result.match = ipv4Hash !== undefined && ipv6Hash !== undefined && ipv4Hash === ipv6Hash;
-    result.ok = result.match && errors.length === 0;
-    return result;
 }

@@ -7,7 +7,8 @@ describe("resolveOptions", () => {
     expect(r.url).toBe("https://example.com/");
     expect(r.timeoutMs).toBe(5000);
     expect(r.resolver).toBe("1.1.1.1");
-    expect(r.bodyHashLimit).toBe(1024 * 1024);
+    expect(r.bodyLimit).toBe(1024 * 1024);
+    expect(r.similarityThreshold).toBe(0.9);
   });
 
   it("respects supplied options", () => {
@@ -15,12 +16,29 @@ describe("resolveOptions", () => {
       url: "https://example.com/health",
       timeoutMs: 1000,
       resolver: "9.9.9.9",
-      bodyHashLimit: 1024,
+      bodyLimit: 1024,
+      similarityThreshold: 0.95,
     });
     expect(r.url).toBe("https://example.com/health");
     expect(r.timeoutMs).toBe(1000);
     expect(r.resolver).toBe("9.9.9.9");
-    expect(r.bodyHashLimit).toBe(1024);
+    expect(r.bodyLimit).toBe(1024);
+    expect(r.similarityThreshold).toBe(0.95);
+  });
+});
+
+describe("resolveOptions similarityThreshold", () => {
+  it("accepts 0 and 1", () => {
+    expect(resolveOptions("example.com", { similarityThreshold: 0 }).similarityThreshold).toBe(0);
+    expect(resolveOptions("example.com", { similarityThreshold: 1 }).similarityThreshold).toBe(1);
+  });
+
+  it("throws outside 0 to 1", () => {
+    for (const similarityThreshold of [-0.1, 1.5, Number.NaN]) {
+      expect(() => resolveOptions("example.com", { similarityThreshold })).toThrow(
+        /invalid similarityThreshold/,
+      );
+    }
   });
 });
 

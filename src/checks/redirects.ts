@@ -100,7 +100,7 @@ async function followChain(
         servername: host,
         url,
         timeoutMs: opts.timeoutMs,
-        bodyLimit: opts.bodyHashLimit,
+        bodyLimit: opts.bodyLimit,
         maxRedirects: 0,
       });
     } catch (e) {

@@ -3,8 +3,13 @@ export function resolveOptions(hostname, opts) {
         url: opts?.url ?? `https://${hostname}/`,
         timeoutMs: opts?.timeoutMs ?? 5000,
         resolver: opts?.resolver ?? "1.1.1.1",
-        bodyHashLimit: opts?.bodyHashLimit ?? 1024 * 1024,
+        bodyLimit: opts?.bodyLimit ?? 1024 * 1024,
+        similarityThreshold: opts?.similarityThreshold ?? 0.9,
     };
+    const threshold = base.similarityThreshold;
+    if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
+        throw new Error(`invalid similarityThreshold: ${threshold} (expected a number from 0 to 1)`);
+    }
     if (opts?.trustAnchors)
         base.trustAnchors = opts.trustAnchors;
     if (opts?.canonicalOrigin !== undefined) {

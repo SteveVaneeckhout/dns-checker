@@ -12,7 +12,8 @@ function hashShingle(buf, start, end) {
     }
     return h1 * 0x100000 + (h2 & 0xfffff);
 }
-function shingleSet(buf, k) {
+/** Hashes of every `k`-byte window of `buf`; a body shorter than `k` is a single shingle. */
+export function shingleSet(buf, k = DEFAULT_K) {
     const set = new Set();
     if (buf.length === 0)
         return set;
@@ -25,14 +26,12 @@ function shingleSet(buf, k) {
     }
     return set;
 }
-export function jaccardShingleSimilarity(a, b, k = DEFAULT_K) {
-    if (a.length === 0 && b.length === 0)
+/** Jaccard index of two shingle sets: 1 when both are empty, 0 when only one is. */
+export function jaccard(a, b) {
+    if (a.size === 0 && b.size === 0)
         return 1;
-    if (a.length === 0 || b.length === 0)
+    if (a.size === 0 || b.size === 0)
         return 0;
-    const setA = shingleSet(a, k);
-    const setB = shingleSet(b, k);
-    const intersection = setA.intersection(setB).size;
-    const union = setA.size + setB.size - intersection;
-    return union === 0 ? 1 : intersection / union;
+    const intersection = a.intersection(b).size;
+    return intersection / (a.size + b.size - intersection);
 }
