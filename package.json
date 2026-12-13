@@ -1,6 +1,6 @@
 {
   "name": "dns-checker",
-  "version": "4.1.0",
+  "version": "4.1.1",
   "description": "A Node.js library that runs DNS-related health checks against a website's hostname",
   "repository": "https://github.com/SteveVaneeckhout/dns-checker",
   "files": [
@@ -29,7 +29,8 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "dns-packet": "^5.6.1"
+    "dns-packet": "^5.6.1",
+    "tldts-icann": "^7.6.8"
   },
   "devDependencies": {
     "@types/dns-packet": "^5.6.5",

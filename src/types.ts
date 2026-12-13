@@ -187,7 +187,8 @@ export interface RedirectResult {
   www: string;
   /**
    * The names whose `http://` and `https://` entry points were checked: `apex` and `www`
-   * when `apex` is a DNS zone apex (it has its own SOA record), else only the hostname.
+   * when `apex` is a registrable domain per the Public Suffix List (ICANN section), such as
+   * `example.com` or `example.co.uk`, else only the hostname.
    */
   hosts: string[];
   /**

@@ -1,7 +1,11 @@
 import { Buffer } from "node:buffer";
 import { describe, expect, it } from "vitest";
-import { apexAndWww, runRedirectCheck, startUrls } from "../../src/checks/redirects.ts";
-import { isZoneApex } from "../../src/net/records.ts";
+import {
+  apexAndWww,
+  redirectHosts,
+  runRedirectCheck,
+  startUrls,
+} from "../../src/checks/redirects.ts";
 import type { HttpFetchOptions } from "../../src/net/http.ts";
 import { resolveOptions } from "../../src/options.ts";
 import { mockDns, mockHttp, packetWith } from "../helpers/mockTransports.ts";
@@ -30,29 +34,13 @@ interface WebOptions {
   v6Hosts?: string[];
   /** What the IPv6 addresses serve; default the same site. */
   v6Site?: Site;
-  /** Names with their own SOA record; default host.test. */
-  zoneApexes?: string[];
 }
-
-const SOA = {
-  mname: "ns.host.test",
-  rname: "hostmaster.host.test",
-  serial: 1,
-  refresh: 3600,
-  retry: 600,
-  expire: 86400,
-  minimum: 300,
-};
 
 function fakeWeb(site: Site, web: WebOptions = {}) {
   const v4Hosts = web.v4Hosts ?? ["host.test", "www.host.test"];
   const v6Hosts = web.v6Hosts ?? [];
-  const zoneApexes = web.zoneApexes ?? ["host.test"];
   const requests: HttpFetchOptions[] = [];
   const dns = mockDns((q) => {
-    if (q.type === "SOA" && zoneApexes.includes(q.name)) {
-      return packetWith([{ name: q.name, type: "SOA", data: SOA }]);
-    }
     if (q.type === "A" && v4Hosts.includes(q.name)) {
       return packetWith([{ name: q.name, type: "A", data: V4 }]);
     }
@@ -96,28 +84,36 @@ describe("apexAndWww / startUrls", () => {
   });
 });
 
-describe("isZoneApex", () => {
-  it("is true only for an SOA record owned by the name itself", async () => {
-    const dns = mockDns((q) => {
-      // Resolvers match names case-insensitively.
-      if (q.name.toLowerCase() === "host.test")
-        return packetWith([{ name: "host.test.", type: "SOA", data: SOA }]);
-      // A CNAME: the resolver follows it and answers the target zone's SOA.
-      if (q.name === "jobs.host.test") {
-        return packetWith([
-          { name: "jobs.host.test", type: "CNAME", data: "edge.cdn.test" },
-          { name: "cdn.test", type: "SOA", data: SOA },
-        ]);
-      }
-      return packetWith([]);
-    });
-    expect(await isZoneApex(dns, "HOST.test")).toBe(true);
-    expect(await isZoneApex(dns, "jobs.host.test")).toBe(false);
-    expect(await isZoneApex(dns, "www.host.test")).toBe(false);
+describe("redirectHosts", () => {
+  const hosts = (hostname: string) => redirectHosts(hostname).hosts;
+
+  it("pairs a registrable domain with its www name, whichever is passed", () => {
+    expect(hosts("example.com")).toEqual(["example.com", "www.example.com"]);
+    expect(hosts("example.co.uk")).toEqual(["example.co.uk", "www.example.co.uk"]);
+    expect(hosts("www.example.co.uk")).toEqual(["example.co.uk", "www.example.co.uk"]);
+    // A TLD the list does not know falls under its default rule: the last label.
+    expect(hosts("host.test")).toEqual(["host.test", "www.host.test"]);
+  });
+
+  it("checks a subdomain alone, also one that is a DNS zone of its own", () => {
+    expect(hosts("shop.example.co.uk")).toEqual(["shop.example.co.uk"]);
+    expect(hosts("www.shop.example.com")).toEqual(["www.shop.example.com"]);
+  });
+
+  it("ignores the private section of the list", () => {
+    // With private suffixes, user.github.io would be registrable and get a www pair.
+    expect(hosts("user.github.io")).toEqual(["user.github.io"]);
+  });
+
+  it("checks public suffixes, single labels and IP addresses alone", () => {
+    expect(hosts("co.uk")).toEqual(["co.uk"]);
+    expect(hosts("www.co.uk")).toEqual(["www.co.uk"]);
+    expect(hosts("localhost")).toEqual(["localhost"]);
+    expect(hosts("192.0.2.1")).toEqual(["192.0.2.1"]);
   });
 });
 
-describe("runRedirectCheck on a name that is not a zone apex", () => {
+describe("runRedirectCheck on a name that is not a registrable domain", () => {
   /** A subdomain that is a CNAME inside host.test, without a www name. */
   const JOBS_SITE: Site = {
     "http://jobs.host.test/": { status: 301, location: "https://jobs.host.test/" },
@@ -144,7 +140,7 @@ describe("runRedirectCheck on a name that is not a zone apex", () => {
     expect(requests.some((q) => q.servername.startsWith("www."))).toBe(false);
   });
 
-  it("checks a www name alone when the rest is not a zone apex either", async () => {
+  it("checks a www name alone when the rest is not a registrable domain either", async () => {
     const { dns, http } = fakeWeb(
       {
         "http://www.jobs.host.test/": { status: 301, location: "https://www.jobs.host.test/" },
@@ -157,7 +153,7 @@ describe("runRedirectCheck on a name that is not a zone apex", () => {
     expect(r.hosts).toEqual(["www.jobs.host.test"]);
   });
 
-  it("still checks the pair for the www name of a zone apex", async () => {
+  it("still checks the pair for the www name of a registrable domain", async () => {
     const { dns, http } = fakeWeb(WWW_SITE);
     const r = await runRedirectCheck("www.host.test", opts, dns, http);
     expect(r.hosts).toEqual(["host.test", "www.host.test"]);
@@ -472,11 +468,8 @@ describe("runRedirectCheck", () => {
     expect(r.errors).toContain("A lookup for host.test: dns broken");
     expect(r.errors).toContain("AAAA lookup for www.host.test: dns broken");
     expect(r.errors.at(-1)).toBe("no IPv4 or IPv6 address for host.test or www.host.test");
-    // Without an SOA answer it cannot tell, so it checks the pair as before and says so.
     expect(r.hosts).toEqual(["host.test", "www.host.test"]);
-    expect(r.warnings).toEqual([
-      "could not tell whether host.test is a zone apex (SOA lookup: dns broken); checked host.test and www.host.test both",
-    ]);
+    expect(r.warnings).toEqual([]);
   });
 
   it("fails a canonical origin that is not HTTPS", async () => {

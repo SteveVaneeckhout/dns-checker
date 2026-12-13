@@ -114,34 +114,41 @@ A custom `TlsTransport.handshake()` result must be `Disposable`: the checks hold
 
 ## What each check actually does
 
-| Check       | Wire calls                                                                                                                                                                                                                           |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| ip          | Resolve A + AAAA, then TLS handshake to each on port 443 to confirm reachability.                                                                                                                                                    |
-| nameservers | Resolve NS for the apex, then SOA-probe each NS on UDP/53 over both v4 and v6.                                                                                                                                                       |
-| sameness    | Resolve A + AAAA, send HTTP/1.1 GET to every address, then compare status, `Location` and a Jaccard byte-shingle body similarity against a reference response.                                                                       |
-| dnssec      | Walk root → … → apex with the DO bit set, verify every RRSIG locally with `node:crypto`.                                                                                                                                             |
-| caa         | Tree-walk CAA per RFC 8659, fetch the leaf cert, match issuer against the CAA tag.                                                                                                                                                   |
-| dane        | Require a secure DNSSEC result for the host, query TLSA at `_443._tcp.<host>`, verify it, match against the served cert.                                                                                                             |
-| redirects   | Resolve A + AAAA for the apex and `www` (or only the name, when it is not a zone apex), then for each family GET each name over HTTP and HTTPS (HTTP on port 80, HTTPS on 443) and follow every redirect by hand, also across hosts. |
+| Check       | Wire calls                                                                                                                                                                                                                                    |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ip          | Resolve A + AAAA, then TLS handshake to each on port 443 to confirm reachability.                                                                                                                                                             |
+| nameservers | Resolve NS for the apex, then SOA-probe each NS on UDP/53 over both v4 and v6.                                                                                                                                                                |
+| sameness    | Resolve A + AAAA, send HTTP/1.1 GET to every address, then compare status, `Location` and a Jaccard byte-shingle body similarity against a reference response.                                                                                |
+| dnssec      | Walk root → … → apex with the DO bit set, verify every RRSIG locally with `node:crypto`.                                                                                                                                                      |
+| caa         | Tree-walk CAA per RFC 8659, fetch the leaf cert, match issuer against the CAA tag.                                                                                                                                                            |
+| dane        | Require a secure DNSSEC result for the host, query TLSA at `_443._tcp.<host>`, verify it, match against the served cert.                                                                                                                      |
+| redirects   | Resolve A + AAAA for the apex and `www` (or only the name, when it is not a registrable domain), then for each family GET each name over HTTP and HTTPS (HTTP on port 80, HTTPS on 443) and follow every redirect by hand, also across hosts. |
 
 ### Redirects
 
 The redirect check first decides which names to request. It strips a leading
-`www.` from the hostname and asks DNS for that name's SOA record:
+`www.` from the hostname and looks the rest up in the ICANN section of the
+[Public Suffix List](https://publicsuffix.org/) (through
+[`tldts-icann`](https://github.com/remusao/tldts)), without a DNS query:
 
-- **A zone apex**, such as `example.com`, has its own SOA record. Visitors type
-  it with and without `www`, so the check pairs it with `www.example.com`,
-  whichever of the two you pass, and requests four entry points:
+- **A registrable domain**, such as `example.com` or `example.co.uk`, is what
+  its owner registered. Visitors type it with and without `www`, so the check
+  pairs it with `www.example.com`, whichever of the two you pass, and requests
+  four entry points:
   - `http://example.com/`
   - `http://www.example.com/`
   - `https://example.com/`
   - `https://www.example.com/`
 - **Any other name**, such as `careers.example.com`, is checked alone, at
   `http://careers.example.com/` and `https://careers.example.com/`. Nobody
-  expects a `www.careers.example.com`.
+  expects a `www.careers.example.com`, also not when `careers.example.com` is
+  a DNS zone of its own. Names under a private suffix, such as
+  `user.github.io`, IP addresses and single-label names are checked alone too.
 
-If the SOA lookup fails, the check requests the pair as for a zone apex and
-adds a warning. The names it requested are in `hosts`.
+A TLD the list does not know yet counts as a public suffix, so
+`example.newtld` is still paired. The list comes with the `tldts-icann`
+package, so a dependency update can change the outcome for a newly listed
+suffix. The names the check requested are in `hosts`.
 
 It follows each chain one response at a time, up to 9 redirects, and records
 every hop (`url`, `address`, `status`, `location`). It does this separately
@@ -170,7 +177,7 @@ must still answer 2xx.
   permanent one (301, 308) belongs
 - a redirect from HTTPS back to HTTP
 - a redirect without a usable `Location` header
-- for a zone apex, a name without an address in a family the other name has
+- for a registrable domain, a name without an address in a family the other name has
 - a canonical origin that is not HTTPS
 
 **Warning** (`ok` is unaffected): an `http://` entry point whose first redirect

@@ -1,5 +1,6 @@
+import { getDomain } from "tldts-icann";
 import { REDIRECT_STATUSES } from "../net/http.js";
-import { isZoneApex, stringRecords } from "../net/records.js";
+import { stringRecords } from "../net/records.js";
 import { errorMessage } from "../util/errors.js";
 /** Most responses fetched per chain; the start URL plus up to 9 redirects. */
 const MAX_HOPS = 10;
@@ -14,21 +15,16 @@ export function apexAndWww(hostname) {
         : { apex: hostname, www: `www.${hostname}` };
 }
 /**
- * The names whose entry points are checked. A zone apex such as `example.com` (or its `www`
- * name) is checked together with the other one of the pair. Any other name, such as
- * `careers.example.com`, is checked alone: nobody expects a `www.careers.example.com`.
+ * The names whose entry points are checked. A registrable domain such as `example.com` or
+ * `example.co.uk` (or its `www` name) is checked together with the other one of the pair.
+ * Any other name, such as `careers.example.com`, is checked alone: nobody expects a
+ * `www.careers.example.com`, even when `careers.example.com` is a DNS zone of its own.
+ * The ICANN section of the Public Suffix List decides what is registrable. IP addresses,
+ * single-label names and bare public suffixes are checked alone.
  */
-export async function redirectHosts(hostname, dns, warnings) {
+export function redirectHosts(hostname) {
     const { apex, www } = apexAndWww(hostname);
-    let apexIsZone;
-    try {
-        apexIsZone = await isZoneApex(dns, apex);
-    }
-    catch (e) {
-        warnings.push(`could not tell whether ${apex} is a zone apex (SOA lookup: ${errorMessage(e)}); checked ${apex} and ${www} both`);
-        apexIsZone = true;
-    }
-    return { apex, www, hosts: apexIsZone ? [apex, www] : [hostname] };
+    return { apex, www, hosts: getDomain(apex) === apex ? [apex, www] : [hostname] };
 }
 /** The entry points: http:// for each host, then https:// for each host. */
 export function startUrls(hosts) {
@@ -203,7 +199,7 @@ async function runFamily(family, urls, hosts, opts, dns, http, errors) {
 export async function runRedirectCheck(hostname, opts, dns, http) {
     const errors = [];
     const warnings = [];
-    const { apex, www, hosts } = await redirectHosts(hostname, dns, warnings);
+    const { apex, www, hosts } = redirectHosts(hostname);
     const urls = startUrls(hosts);
     const [ipv4, ipv6] = await Promise.all([
         runFamily(IPV4, urls, hosts, opts, dns, http, errors),
